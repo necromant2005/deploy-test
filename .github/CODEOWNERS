@@ -1,0 +1,6 @@
+# Replace @repository-owner with the trusted maintainer or team before enabling
+# production. Branch protection should require this ownership review.
+/.github/workflows/ @repository-owner
+/deploy/ @repository-owner
+/infrastructure/ @repository-owner
+

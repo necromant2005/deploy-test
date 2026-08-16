@@ -1,0 +1,7 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+deploy/runtime.env
+deploy/deployment.env
+.DS_Store

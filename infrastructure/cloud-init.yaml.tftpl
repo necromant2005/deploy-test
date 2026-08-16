@@ -1,0 +1,44 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - docker.io
+  - docker-compose-v2
+  - jq
+  - libicu74
+  - shellcheck
+  - unattended-upgrades
+  - xz-utils
+
+write_files:
+  - path: /usr/local/sbin/bootstrap-production-host
+    owner: root:root
+    permissions: '0750'
+    encoding: b64
+    content: ${bootstrap_script_b64}
+  - path: /run/production-runner-bootstrap.env
+    owner: root:root
+    permissions: '0600'
+    encoding: b64
+    content: ${bootstrap_env_b64}
+  - path: /etc/docker/daemon.json
+    owner: root:root
+    permissions: '0644'
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "10m",
+          "max-file": "3"
+        }
+      }
+
+runcmd:
+  - [systemctl, enable, --now, docker]
+  - [systemctl, restart, docker]
+  - [/usr/local/sbin/bootstrap-production-host]
+
+final_message: "Production Docker host bootstrap finished after $UPTIME seconds"
+

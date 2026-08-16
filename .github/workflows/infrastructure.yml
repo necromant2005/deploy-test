@@ -1,0 +1,128 @@
+name: Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: OpenTofu operation
+        required: true
+        type: choice
+        default: plan
+        options:
+          - plan
+          - apply
+      replace_server:
+        description: Force replacement of the server while preserving its Primary IP and Volume
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-host
+  cancel-in-progress: false
+
+jobs:
+  tofu:
+    runs-on: ubuntu-24.04
+    environment: infrastructure
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.TOFU_STATE_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.TOFU_STATE_SECRET_KEY }}
+      AWS_ENDPOINT_URL_S3: ${{ vars.TOFU_STATE_ENDPOINT }}
+      AWS_REGION: ${{ vars.TOFU_STATE_REGION }}
+      HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+      TF_VAR_github_repository_url: https://github.com/${{ github.repository }}
+      TF_VAR_server_name: ${{ vars.HCLOUD_SERVER_NAME || 'production-app' }}
+      TF_VAR_server_type: ${{ vars.HCLOUD_SERVER_TYPE || 'cx23' }}
+      TF_VAR_location: ${{ vars.HCLOUD_LOCATION || 'fsn1' }}
+      TF_VAR_volume_size_gb: ${{ vars.HCLOUD_VOLUME_SIZE_GB || '20' }}
+      TF_VAR_tailscale_auth_key: ${{ secrets.TAILSCALE_AUTH_KEY }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: 1.10.6
+
+      - name: Obtain an expiring runner token
+        env:
+          ADMIN_TOKEN: ${{ secrets.GITHUB_RUNNER_ADMIN_TOKEN }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          token=not-used-for-plan
+          if [[ "$OPERATION" == apply ]]; then
+            response="$(curl --fail-with-body --silent --show-error --request POST \
+              --header 'Accept: application/vnd.github+json' \
+              --header "Authorization: Bearer ${ADMIN_TOKEN}" \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners/registration-token")"
+            token="$(jq --exit-status --raw-output .token <<<"$response")"
+          fi
+          echo "::add-mask::$token"
+          echo "TF_VAR_runner_registration_token=$token" >>"$GITHUB_ENV"
+
+      - name: Initialize remote state
+        env:
+          STATE_BUCKET: ${{ vars.TOFU_STATE_BUCKET }}
+        run: |
+          tofu -chdir=infrastructure init \
+            -backend-config="bucket=${STATE_BUCKET}" \
+            -backend-config="key=one-ghost-blog-deploy/production.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_path_style=true" \
+            -backend-config="use_lockfile=true" \
+            -backend-config="skip_credentials_validation=true" \
+            -backend-config="skip_region_validation=true" \
+            -backend-config="skip_requesting_account_id=true"
+
+      - name: Validate configuration
+        run: |
+          tofu -chdir=infrastructure fmt -check -recursive
+          tofu -chdir=infrastructure validate
+
+      - name: Create plan
+        env:
+          REPLACE_SERVER: ${{ inputs.replace_server }}
+        run: |
+          plan_args=(-input=false -out=production.tfplan)
+          if [[ "$REPLACE_SERVER" == true ]]; then
+            plan_args+=(-replace=hcloud_server.app)
+          fi
+          tofu -chdir=infrastructure plan "${plan_args[@]}"
+
+      - name: Apply reviewed plan
+        if: inputs.operation == 'apply'
+        run: tofu -chdir=infrastructure apply -input=false -auto-approve production.tfplan
+
+      - name: Verify production runner is online
+        if: inputs.operation == 'apply'
+        env:
+          ADMIN_TOKEN: ${{ secrets.GITHUB_RUNNER_ADMIN_TOKEN }}
+          RUNNER_NAME: ${{ vars.HCLOUD_SERVER_NAME || 'production-app' }}
+        run: |
+          for _ in {1..60}; do
+            response="$(curl --fail-with-body --silent --show-error \
+              --header 'Accept: application/vnd.github+json' \
+              --header "Authorization: Bearer ${ADMIN_TOKEN}" \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100")"
+            status="$(jq --raw-output --arg name "$RUNNER_NAME" \
+              '.runners[] | select(.name == $name) | .status' <<<"$response")"
+            if [[ "$status" == online ]]; then
+              echo "Runner ${RUNNER_NAME} is online"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Runner ${RUNNER_NAME} did not become online within 10 minutes" >&2
+          exit 1
+
+      - name: Publish stable server address
+        if: inputs.operation == 'apply'
+        run: echo "### Server IPv4 $(tofu -chdir=infrastructure output -raw server_ipv4)" >>"$GITHUB_STEP_SUMMARY"

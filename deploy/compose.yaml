@@ -1,0 +1,43 @@
+name: production-app
+
+services:
+  app:
+    image: ${APP_IMAGE:?APP_IMAGE must be a digest-qualified GHCR image}
+    env_file:
+      - runtime.env
+    restart: unless-stopped
+    volumes:
+      - type: bind
+        source: ${APP_DATA_ROOT:-/srv/app-data/app}
+        target: ${APP_DATA_PATH:?APP_DATA_PATH is required}
+    networks:
+      - app
+
+  caddy:
+    image: ${CADDY_IMAGE:-caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d}
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+      APP_DOMAIN: ${APP_DOMAIN:?APP_DOMAIN is required}
+      APP_PORT: ${APP_PORT:?APP_PORT is required}
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - target: 80
+        published: "80"
+        protocol: tcp
+        mode: host
+      - target: 443
+        published: "443"
+        protocol: tcp
+        mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /srv/app-data/caddy-data:/data
+      - /srv/app-data/caddy-config:/config
+    networks:
+      - app
+
+networks:
+  app:
+    name: production-app

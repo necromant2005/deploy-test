@@ -1,0 +1,112 @@
+name: Redeploy release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing stable release tag to deploy, for example v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: production-host
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      image_repository: ${{ steps.resolve.outputs.image_repository }}
+      image_digest: ${{ steps.resolve.outputs.image_digest }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Check out repository history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve stable release image
+        id: resolve
+        env:
+          TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must use vMAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+          [[ "$(jq -r .draft <<<"$release")" == false ]]
+          [[ "$(jq -r .prerelease <<<"$release")" == false ]]
+          git fetch --no-tags origin "$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" "refs/tags/${TAG}:refs/tags/${TAG}"
+          commit="$(git rev-list --verify --max-count=1 "${TAG}^{commit}")"
+          git merge-base --is-ancestor "$commit" "origin/${DEFAULT_BRANCH}"
+          image_repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image_digest="$(docker buildx imagetools inspect "${image_repository}:${TAG}" | awk '$1 == "Digest:" { print $2; exit }')"
+          if [[ ! "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Could not resolve immutable digest for ${image_repository}:${TAG}" >&2
+            exit 1
+          fi
+          {
+            echo "release_tag=$TAG"
+            echo "commit=$commit"
+            echo "image_repository=$image_repository"
+            echo "image_digest=$image_digest"
+          } >>"$GITHUB_OUTPUT"
+
+  deploy:
+    needs: resolve
+    runs-on:
+      - self-hosted
+      - linux
+      - production
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out selected release deployment code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.release_tag }}
+
+      - name: Deploy image digest and verify readiness
+        env:
+          APP_IMAGE: ${{ needs.resolve.outputs.image_repository }}@${{ needs.resolve.outputs.image_digest }}
+          EXPECTED_IMAGE_REPOSITORY: ${{ needs.resolve.outputs.image_repository }}
+          APP_DOMAIN: ${{ vars.APP_DOMAIN }}
+          APP_PORT: ${{ vars.APP_PORT }}
+          APP_HEALTH_PATH: ${{ vars.APP_HEALTH_PATH || '/health' }}
+          APP_DATA_PATH: ${{ vars.APP_DATA_PATH }}
+          ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+          PRODUCTION_ENV_FILE: ${{ secrets.PRODUCTION_ENV_FILE }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+          WORKFLOW_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker_config="$(mktemp -d)"
+          export DOCKER_CONFIG="$docker_config"
+          cleanup() {
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            rm -rf -- "$docker_config"
+          }
+          trap cleanup EXIT
+          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          bash deploy/deploy.sh
